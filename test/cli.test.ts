@@ -85,6 +85,70 @@ const validateConfig = {
   'locales/en/translation.json': { greeting: 'Hello {{name}}', title: 'Settings' },
 };
 
+describe('analyze', () => {
+  it('limits newly selected files to enabled literal input labels', async () => {
+    const source = `export const View = ({t, hint}) => <form>
+  <input placeholder="Search receipts" title="Other title" />
+  {/* locin-disable-next-line */}
+  <input aria-label="Disabled label" />
+  <Input placeholder="Private component" />
+  <textarea placeholder="Other field" />
+  <input placeholder={hint} aria-label={t('key')} />
+</form>`;
+    const dir = fixture({ 'App.tsx': source });
+    const fix = await run(['analyze', '--fix'], dir);
+    expect(fix.code).toBe(0);
+    expect(fix.stdout).toContain('auto-fixed occurrences: 1');
+    expect(fs.readFileSync(path.join(dir, 'App.tsx'), 'utf8')).toBe(
+      source.replace('"Search receipts"', "{t('app.searchReceipts')}"),
+    );
+  });
+
+  it.each([true, false])('previews and fixes literal input labels (button: %s)', async (button) => {
+    const source = `export function Search({t}: {t: (k: string) => string}) {
+  return <form>
+    ${button ? '<button>Find receipts</button>' : ''}
+    <input placeholder="Search receipts" aria-label="Search by invoice" />
+    <input placeholder={t('search')} aria-label={t('invoice')} />
+    <input type="search" name="search" id="search" data-testid="Search by order" />
+  </form>
+}`;
+    const dir = fixture({
+      'package.json': { name: 'invoice', dependencies: { i18next: '^25.0.0', 'react-i18next': '^16.0.0' } },
+      'App.tsx': source,
+    });
+    const app = path.join(dir, 'App.tsx');
+    const map = path.join(dir, '.locin/key-map.json');
+    const texts = ['Search receipts', 'Search by invoice'];
+    if (button) texts.push('Find receipts');
+
+    const preview = await run(['analyze', '--verbose'], dir);
+    expect(preview.code).toBe(0);
+    expect(preview.stdout).toContain(`potential untranslated strings: ${texts.length}`);
+    for (const text of texts) expect(preview.stdout).toContain(text);
+    expect(fs.existsSync(map)).toBe(false);
+    expect(fs.readFileSync(app, 'utf8')).toBe(source);
+
+    const fix = await run(['analyze', '--fix'], dir);
+    expect(fix.code).toBe(0);
+    expect(fix.stdout).toContain(`auto-fixed occurrences: ${texts.length}`);
+    expect(fix.stdout).toContain('remaining after autofix: 0');
+    const updated = fs.readFileSync(app, 'utf8');
+    expect(updated).toBe(source
+      .replace('Find receipts', "{t('app.findReceipts')}")
+      .replace('"Search receipts"', "{t('app.searchReceipts')}")
+      .replace('"Search by invoice"', "{t('app.searchByInvoice')}"));
+    const keys = fs.readFileSync(map, 'utf8');
+    expect(Object.values<{ text: string }>(JSON.parse(keys)).map(entry => entry.text).sort()).toEqual(texts.sort());
+
+    const repeat = await run(['analyze', '--fix'], dir);
+    expect(repeat.code).toBe(0);
+    expect(repeat.stdout).toContain('auto-fixed occurrences: 0');
+    expect(fs.readFileSync(app, 'utf8')).toBe(updated);
+    expect(fs.readFileSync(map, 'utf8')).toBe(keys);
+  });
+});
+
 describe('validate', () => {
   it('--ci exits 3 and prints one ok:false result when a check fails', async () => {
     const dir = fixture({ ...validateConfig, 'locales/de/translation.json': { greeting: 'Hallo', title: 'Einstellungen' } });

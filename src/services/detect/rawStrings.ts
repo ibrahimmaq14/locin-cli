@@ -93,13 +93,6 @@ function getDisabledLines(filePath: string): Set<number> {
   return disabledLinesCache.get(filePath)!;
 }
 
-function filterByDisabledRanges(issues: RawStringIssue[]): RawStringIssue[] {
-  return issues.filter((issue) => {
-    const disabled = getDisabledLines(issue.filePath);
-    return !disabled.has(issue.line);
-  });
-}
-
 // ─── Composed text detection (for post-filtering third-party plugin results) ───
 const INLINE_TAGS = new Set([
   'span', 'a', 'em', 'strong', 'b', 'i', 'u', 's',
@@ -186,12 +179,6 @@ function getComposedTextLines(filePath: string): Set<number> {
   return composedTextCache.get(filePath)!;
 }
 
-function filterByComposedText(issues: RawStringIssue[]): RawStringIssue[] {
-  return issues.filter((issue) => {
-    const composed = getComposedTextLines(issue.filePath);
-    return !composed.has(issue.line);
-  });
-}
 // ─── end composed text detection ───
 
 function createPluginEslint(repoRoot: string) {
@@ -215,16 +202,18 @@ function createPluginEslint(repoRoot: string) {
         },
         plugins: {
           i18next: pluginI18next,
+          internalization: { rules: { 'no-raw-strings': noRawStringsRule } },
         },
         rules: {
           [DETECTION_RULE_ID]: 'warn',
+          [FIX_RULE_ID]: ['warn', { inputLabelsOnly: 'preview' }],
         },
       },
     ],
   });
 }
 
-function createFixEslint(repoRoot: string, allowedIssueKeys: string[]) {
+function createFixEslint(repoRoot: string, inputLabelsOnly: boolean) {
   return new ESLint({
     cwd: repoRoot,
     fix: true,
@@ -251,11 +240,28 @@ function createFixEslint(repoRoot: string, allowedIssueKeys: string[]) {
           },
         },
         rules: {
-          [FIX_RULE_ID]: ['warn', { allowedIssueKeys }],
+          [FIX_RULE_ID]: ['warn', inputLabelsOnly ? { inputLabelsOnly: 'fix' } : {}],
         },
       },
     ],
   });
+}
+
+function collectIssues(results: ESLint.LintResult[]) {
+  const issues: RawStringIssue[] = [];
+  const pluginFiles = new Set<string>();
+  for (const result of results) {
+    for (const message of result.messages) {
+      if (message.ruleId !== DETECTION_RULE_ID && message.ruleId !== FIX_RULE_ID) continue;
+      const issue = toIssue(result, message);
+      if (message.ruleId === DETECTION_RULE_ID) {
+        if (getDisabledLines(issue.filePath).has(issue.line) || getComposedTextLines(issue.filePath).has(issue.line)) continue;
+        pluginFiles.add(issue.filePath);
+      }
+      issues.push(issue);
+    }
+  }
+  return { issues, pluginFiles };
 }
 
 export async function scanRawStringsWithEslint(
@@ -269,15 +275,9 @@ export async function scanRawStringsWithEslint(
   const pluginEslint = createPluginEslint(repoRoot);
   const initialResults = await pluginEslint.lintFiles(JS_TS_PATTERNS);
 
-  const rawInitialIssues: RawStringIssue[] = [];
-  for (const result of initialResults) {
-    for (const message of result.messages) {
-      if (message.ruleId !== DETECTION_RULE_ID) continue;
-      rawInitialIssues.push(toIssue(result, message));
-    }
-  }
-  const initialIssues = filterByComposedText(filterByDisabledRanges(rawInitialIssues));
-  const initialFilesWithIssues = new Set(initialIssues.map((issue) => issue.filePath)).size;
+  const { issues: initialIssues, pluginFiles } = collectIssues(initialResults);
+  const files = new Set(initialIssues.map((issue) => issue.filePath));
+  const initialFilesWithIssues = files.size;
 
   if (!fix || initialIssues.length === 0) {
     return {
@@ -291,32 +291,18 @@ export async function scanRawStringsWithEslint(
     };
   }
 
-  const filesWithIssues = Array.from(new Set(initialIssues.map((issue) => issue.filePath)));
-  if (filesWithIssues.length === 0) {
-    return {
-      filesScanned: initialResults.length,
-      initialIssueCount: initialIssues.length,
-      issueCount: initialIssues.length,
-      fixedCount: 0,
-      initialFilesWithIssues,
-      finalFilesWithIssues: initialFilesWithIssues,
-      issues: initialIssues,
-    };
+  // Preserve the existing fixer for files already selected by i18next. A label
+  // alone must not enable unrelated fixes elsewhere in the same file.
+  const labelFiles = [...files].filter((file) => !pluginFiles.has(file));
+  if (pluginFiles.size) {
+    await ESLint.outputFixes(await createFixEslint(repoRoot, false).lintFiles([...pluginFiles]));
   }
-
-  const fixEslint = createFixEslint(repoRoot, []);
-  const fixResults = await fixEslint.lintFiles(filesWithIssues);
-  await ESLint.outputFixes(fixResults);
+  if (labelFiles.length) {
+    await ESLint.outputFixes(await createFixEslint(repoRoot, true).lintFiles(labelFiles));
+  }
 
   const finalResults = await pluginEslint.lintFiles(JS_TS_PATTERNS);
-  const rawFinalIssues: RawStringIssue[] = [];
-  for (const result of finalResults) {
-    for (const message of result.messages) {
-      if (message.ruleId !== DETECTION_RULE_ID) continue;
-      rawFinalIssues.push(toIssue(result, message));
-    }
-  }
-  const finalIssues = filterByComposedText(filterByDisabledRanges(rawFinalIssues));
+  const { issues: finalIssues } = collectIssues(finalResults);
 
   const fixedCount = Math.max(0, initialIssues.length - finalIssues.length);
   const finalFilesWithIssues = new Set(finalIssues.map((issue) => issue.filePath)).size;

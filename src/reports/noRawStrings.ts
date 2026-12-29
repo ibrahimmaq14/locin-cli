@@ -83,6 +83,7 @@ export const noRawStringsRule: Rule.RuleModule = {
       {
         type: 'object',
         properties: {
+          inputLabelsOnly: { enum: ['preview', 'fix'] },
           allowedIssueKeys: {
             type: 'array',
             items: { type: 'string' },
@@ -104,7 +105,7 @@ export const noRawStringsRule: Rule.RuleModule = {
       (context as unknown as { filename?: string }).filename ??
       (context as unknown as { getFilename?: () => string }).getFilename?.() ??
       '';
-    const option = (context.options?.[0] ?? {}) as { allowedIssueKeys?: string[] };
+    const option = (context.options?.[0] ?? {}) as { allowedIssueKeys?: string[]; inputLabelsOnly?: 'preview' | 'fix' };
     const allowedIssueKeys = new Set(Array.isArray(option.allowedIssueKeys) ? option.allowedIssueKeys : []);
     let importInsertionScheduled = false;
     const keyMap: Record<string, { text: string; file: string; nodeType: string }> = {};
@@ -467,6 +468,19 @@ export const noRawStringsRule: Rule.RuleModule = {
       if (isInsideCodeBlockElement(node)) return;
       if (isInsideIconFontElement(node)) return;
       if (!isAllowedNode(node)) return;
+
+      if (option.inputLabelsOnly) {
+        const attr = node.parent;
+        const name = getJsxAttributeName(attr);
+        if (node.type !== 'Literal' || (name !== 'placeholder' && name !== 'aria-label')) return;
+        const tag = attr.parent?.name;
+        if (tag?.type !== 'JSXIdentifier' || tag.name !== 'input') return;
+        if (option.inputLabelsOnly === 'preview') {
+          // ESLint invokes fix callbacks even during preview, which would populate the key map.
+          context.report({ node, message: `disallow literal string: ${name}=${node.raw}` });
+          return;
+        }
+      }
 
       context.report({
         node,
